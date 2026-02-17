@@ -90,6 +90,9 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { getPrediction, getPredictions } from '../api'
+import { useToast } from '../composables/useToast'
+
+const { showToast } = useToast()
 
 const loading = ref(false)
 const prediction = ref(null)
@@ -100,9 +103,10 @@ const handlePredict = async () => {
   try {
     const { data } = await getPrediction()
     prediction.value = data.prediction
+    showToast('预测成功', 'success')
     loadPredictions()
   } catch (e) {
-    alert(e.response?.data?.detail || '预测失败，请先训练模型')
+    showToast(e.response?.data?.detail || '预测失败，请先训练模型', 'error')
   } finally {
     loading.value = false
   }

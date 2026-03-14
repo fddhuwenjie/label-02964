@@ -86,7 +86,7 @@
         <!-- 爬取数据 -->
         <div class="form-section">
           <h4>🌐 从网络爬取数据</h4>
-          <p class="form-hint">支持爬取730期数据（n至n+730期）</p>
+          <p class="form-hint">支持爬取730期数据（n至n+730期），离线环境下自动使用本地生成数据</p>
           <div class="form-row">
             <div class="form-group">
               <label>起始期号</label>
@@ -188,7 +188,8 @@ const handleScrape730 = async () => {
   scrape730Loading.value = true
   try {
     const { data } = await scrape730Data(scrapeForm.value.start)
-    showMessage(data.message, data.status === 'success' ? 'success' : 'warning')
+    const type = data.source && data.source.includes('本地') ? 'warning' : (data.status === 'success' ? 'success' : 'warning')
+    showMessage(data.message, type)
     loadStats()
   } catch (e) {
     showMessage(e.response?.data?.detail || '爬取失败', 'error')
@@ -201,7 +202,8 @@ const handleScrape = async () => {
   scrapeLoading.value = true
   try {
     const { data } = await scrapeData(scrapeForm.value.start, scrapeForm.value.start + 99)
-    showMessage(data.message, data.status === 'success' ? 'success' : 'warning')
+    const type = data.source && data.source.includes('本地') ? 'warning' : (data.status === 'success' ? 'success' : 'warning')
+    showMessage(data.message, type)
     loadStats()
   } catch (e) {
     showMessage(e.response?.data?.detail || '爬取失败', 'error')

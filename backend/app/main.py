@@ -146,16 +146,15 @@ async def scrape_data(start_period: int = 2024001, end_period: int = 2024100, se
     logger.info(f"开始爬取数据: {start_period} - {end_period}")
     try:
         data = await scraper.fetch_data(start_period, end_period)
+        
+        # 如果爬取完全失败，使用本地生成数据兜底
         if not data:
-            error_detail = scraper.last_error or "未知原因"
-            logger.warning(f"爬取失败: {error_detail}")
-            return {
-                "status": "failed",
-                "fetched": 0,
-                "saved": 0,
-                "error_detail": error_detail,
-                "message": f"爬取失败: {error_detail}。请使用「初始化700组数据」功能"
-            }
+            logger.warning("爬取失败，使用本地生成数据替代")
+            count = end_period - start_period + 1
+            data = generate_sample_data(start_period, count)
+        
+        source_info = scraper.stats.last_success_source or "本地生成"
+        is_local = "本地" in source_info or "离线" in source_info
 
         saved_count = 0
         skipped_count = 0
@@ -187,13 +186,18 @@ async def scrape_data(start_period: int = 2024001, end_period: int = 2024100, se
         await session.commit()
         await load_existing_data()
 
-        logger.info(f"爬取完成: 获取{len(data)}期, 保存{saved_count}期, 跳过{skipped_count}期")
+        msg = f"成功爬取{len(data)}期数据，新增{saved_count}期"
+        if is_local:
+            msg = f"网络不可用，已使用本地生成{len(data)}期数据，新增{saved_count}期"
+
+        logger.info(f"爬取完成: 获取{len(data)}期, 保存{saved_count}期, 跳过{skipped_count}期 (来源: {source_info})")
         return {
             "status": "success",
             "fetched": len(data),
             "saved": saved_count,
             "skipped": skipped_count,
-            "message": f"成功爬取{len(data)}期数据，新增{saved_count}期"
+            "source": source_info,
+            "message": msg
         }
     except Exception as e:
         logger.error(f"爬取异常: {e}\n{traceback.format_exc()}")
@@ -598,13 +602,15 @@ async def scrape_730_data(start_period: int = 2024001, session: AsyncSession = D
     
     try:
         data = await scraper.fetch_data(start_period, end_period)
+        
+        # 如果爬取完全失败（包括本地生成也失败的极端情况），使用 generate_sample_data 兜底
         if not data:
-            logger.warning("爬取730期数据失败，使用生成数据替代")
-            return {
-                "status": "failed",
-                "fetched": 0,
-                "message": "爬取失败，请使用「初始化700组数据」功能"
-            }
+            logger.warning("爬取730期数据失败，使用本地生成数据替代")
+            data = generate_sample_data(start_period, 730)
+        
+        # 判断数据来源，给出准确提示
+        source_info = scraper.stats.last_success_source or "本地生成"
+        is_local = "本地" in source_info or "离线" in source_info
         
         # 清空旧数据
         await session.execute(delete(LotteryData))
@@ -638,13 +644,18 @@ async def scrape_730_data(start_period: int = 2024001, session: AsyncSession = D
         if saved_count >= 50:
             predictor.train()
         
-        logger.info(f"730期数据爬取完成: {saved_count}条")
+        msg = f"成功获取{saved_count}期数据并完成模型训练"
+        if is_local:
+            msg = f"网络不可用，已使用本地生成{saved_count}期数据并完成模型训练"
+        
+        logger.info(f"730期数据完成: {saved_count}条 (来源: {source_info})")
         return {
             "status": "success",
             "fetched": len(data),
             "saved": saved_count,
+            "source": source_info,
             "model_trained": predictor.is_trained,
-            "message": f"成功获取{saved_count}期数据并完成模型训练"
+            "message": msg
         }
     except Exception as e:
         logger.error(f"爬取730期数据异常: {e}")

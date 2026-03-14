@@ -1,5 +1,6 @@
 import aiohttp
 import asyncio
+import socket
 from typing import List, Dict, Optional
 import random
 import re
@@ -30,12 +31,34 @@ class ScrapeStats:
     last_error: str = ""
 
 
+def _check_network_available() -> bool:
+    """快速检测网络是否可用（纯IP连接，避免DNS阻塞）"""
+    # 使用纯IP地址避免DNS解析阻塞（DNS在离线环境可能卡30秒+）
+    # 这些是公共DNS服务器IP，只测TCP连通性
+    test_targets = [
+        ("114.114.114.114", 53),   # 国内公共DNS
+        ("223.5.5.5", 53),         # 阿里DNS
+        ("8.8.8.8", 53),           # Google DNS
+    ]
+    for host, port in test_targets:
+        try:
+            sock = socket.create_connection((host, port), timeout=2)
+            sock.close()
+            return True
+        except (socket.timeout, socket.error, OSError):
+            continue
+    return False
+
+
 class LotteryScraper:
-    """双色球数据爬虫 - 增强版（多数据源 + 重试机制）"""
+    """双色球数据爬虫 - 增强版（多数据源 + 重试机制 + 离线自动降级）"""
     
-    MAX_RETRIES = 3
-    RETRY_DELAY = 2  # 秒
-    REQUEST_TIMEOUT = 30
+    MAX_RETRIES = 1       # 每个源只重试1次（共2次尝试）
+    RETRY_DELAY = 1       # 重试间隔1秒
+    REQUEST_TIMEOUT = 8   # 单次请求总超时
+    CONNECT_TIMEOUT = 3   # TCP连接超时
+    SOCK_CONNECT_TIMEOUT = 5  # socket连接超时（含SSL握手）
+    SOURCE_TIMEOUT = 10   # 单个数据源总超时（包含所有重试）
     
     # 多个User-Agent轮换
     USER_AGENTS = [
@@ -70,7 +93,7 @@ class LotteryScraper:
         return self._stats
     
     async def fetch_data(self, start_period: int, end_period: int) -> List[Dict]:
-        """爬取数据（多数据源 + 重试机制）"""
+        """爬取数据（多数据源 + 重试机制 + 离线自动降级）"""
         logger.info(f"开始爬取数据: {start_period} - {end_period}")
         self._last_error = ""
         self._stats.total_attempts += 1
@@ -85,13 +108,26 @@ class LotteryScraper:
         
         total_needed = end_period - start_period + 1
         
-        # 多数据源配置（按优先级排序）
+        # 快速检测网络连通性（纯IP，不走DNS，最多6秒）
+        # 离线/封闭Docker环境直接跳过所有网络源
+        network_available = _check_network_available()
+        if not network_available:
+            logger.warning("检测到网络不可用（离线/封闭环境），直接使用本地生成数据")
+            data = generate_sample_data(start_period, total_needed)
+            self._cache[cache_key] = (datetime.now(), data)
+            self._stats.successful_attempts += 1
+            self._stats.last_success_source = "本地生成(离线)"
+            self._stats.sources_tried = ["本地生成(离线)"]
+            self._last_error = "网络不可用，已使用本地生成数据"
+            return data
+        
+        # 网络可用时，按优先级尝试多数据源
         sources = [
             ("福彩官网", self._fetch_from_cwl_with_retry),
             ("500彩票网", self._fetch_from_500_with_retry),
             ("彩票2元网", self._fetch_from_2yuan_with_retry),
             ("开奖啦", self._fetch_from_kjla_with_retry),
-            ("本地生成", self._fetch_from_local_generator),
+            ("本地生成", lambda count: self._fetch_from_local_generator(count, start_period)),
         ]
         
         self._stats.sources_tried = []
@@ -101,7 +137,11 @@ class LotteryScraper:
             self._stats.sources_tried.append(source_name)
             
             try:
-                result = await fetch_func(total_needed)
+                # 给每个数据源加硬超时，防止DNS/SSL等底层阻塞
+                result = await asyncio.wait_for(
+                    fetch_func(total_needed),
+                    timeout=self.SOURCE_TIMEOUT
+                )
                 
                 if result.success and result.data:
                     # 过滤期号范围
@@ -115,6 +155,9 @@ class LotteryScraper:
                 else:
                     logger.warning(f"{source_name}获取失败: {result.error_message}")
                     self._last_error = f"{source_name}: {result.error_message}"
+            except asyncio.TimeoutError:
+                logger.warning(f"{source_name}超时({self.SOURCE_TIMEOUT}秒)，跳过")
+                self._last_error = f"{source_name}: 超时"
             except Exception as e:
                 logger.error(f"{source_name}异常: {e}")
                 self._last_error = f"{source_name}: {str(e)}"
@@ -125,17 +168,20 @@ class LotteryScraper:
         return []
     
     async def _fetch_from_cwl_with_retry(self, count: int) -> ScrapeResult:
-        """从福彩官网获取（带重试）"""
+        """从福彩官网获取（带重试+硬超时）"""
         last_error = ""
-        
+
         for retry in range(self.MAX_RETRIES):
             try:
                 if retry > 0:
-                    delay = self.RETRY_DELAY * (2 ** (retry - 1))  # 指数退避
+                    delay = self.RETRY_DELAY
                     logger.info(f"第{retry + 1}次重试，等待{delay}秒...")
                     await asyncio.sleep(delay)
-                
-                result = await self._fetch_from_cwl_paginated(count)
+
+                result = await asyncio.wait_for(
+                    self._fetch_from_cwl_paginated(count),
+                    timeout=self.SOURCE_TIMEOUT
+                )
                 if result:
                     return ScrapeResult(
                         success=True,
@@ -147,8 +193,9 @@ class LotteryScraper:
                     last_error = "返回数据为空"
                     
             except asyncio.TimeoutError:
-                last_error = f"请求超时 (第{retry + 1}次)"
-                logger.warning(last_error)
+                last_error = f"超时({self.SOURCE_TIMEOUT}秒)"
+                logger.warning(f"福彩官网第{retry + 1}次尝试超时")
+                break  # 超时直接放弃
             except aiohttp.ClientError as e:
                 last_error = f"网络错误: {type(e).__name__} - {str(e)}"
                 logger.warning(last_error)
@@ -211,8 +258,8 @@ class LotteryScraper:
         }
         
         connector = aiohttp.TCPConnector(ssl=False, limit=5)
-        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT)
-        
+        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT, connect=self.CONNECT_TIMEOUT, sock_connect=self.SOCK_CONNECT_TIMEOUT, sock_read=self.REQUEST_TIMEOUT)
+
         async with aiohttp.ClientSession(connector=connector, headers=headers, timeout=timeout) as session:
             for page in range(pages):
                 try:
@@ -233,14 +280,16 @@ class LotteryScraper:
                             else:
                                 error_msg = data.get('message', '未知错误')
                                 logger.warning(f"第{page + 1}页API返回异常: {error_msg}")
+                                break  # API格式异常，不再继续
                         elif response.status == 403:
                             logger.error(f"第{page + 1}页被拒绝访问(403)，可能触发反爬")
                             break
                         elif response.status == 429:
                             logger.warning(f"请求过于频繁(429)，等待后重试")
-                            await asyncio.sleep(5)
+                            await asyncio.sleep(3)
                         else:
                             logger.warning(f"第{page + 1}页HTTP错误: {response.status}")
+                            break  # 其他HTTP错误（404等），快速退出
                     
                     if page < pages - 1:
                         await asyncio.sleep(0.5)
@@ -290,7 +339,7 @@ class LotteryScraper:
     async def _fetch_from_backup_sources(self) -> List[Dict]:
         """从备用源获取"""
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=15)
+        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT, connect=self.CONNECT_TIMEOUT, sock_connect=self.SOCK_CONNECT_TIMEOUT, sock_read=self.REQUEST_TIMEOUT)
         
         async with aiohttp.ClientSession(connector=connector, headers=self._get_headers(), timeout=timeout) as session:
             backup_urls = [
@@ -313,7 +362,7 @@ class LotteryScraper:
         return []
     
     async def _fetch_from_500_with_retry(self, count: int) -> ScrapeResult:
-        """从500彩票网获取（带重试）"""
+        """从500彩票网获取（带重试+硬超时）"""
         last_error = ""
         
         for retry in range(self.MAX_RETRIES):
@@ -321,16 +370,48 @@ class LotteryScraper:
                 if retry > 0:
                     await asyncio.sleep(self.RETRY_DELAY * retry)
                 
-                result = await self._fetch_from_500(count)
+                # 在独立线程中运行，确保超时可以强制生效
+                loop = asyncio.get_event_loop()
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(None, self._fetch_from_500_sync, count),
+                    timeout=self.SOURCE_TIMEOUT
+                )
                 if result:
                     return ScrapeResult(success=True, data=result, source="500彩票网", retry_count=retry)
                 else:
                     last_error = "返回数据为空"
+            except asyncio.TimeoutError:
+                last_error = f"超时({self.SOURCE_TIMEOUT}秒)"
+                logger.warning(f"500彩票网第{retry + 1}次尝试超时")
+                break  # 超时直接放弃，不再重试
             except Exception as e:
                 last_error = f"{type(e).__name__}: {str(e)}"
                 logger.warning(f"500彩票网第{retry + 1}次尝试失败: {last_error}")
         
         return ScrapeResult(success=False, data=[], error_message=last_error, source="500彩票网", retry_count=self.MAX_RETRIES)
+    
+    def _fetch_from_500_sync(self, count: int) -> List[Dict]:
+        """500彩票网同步版本（在线程池中运行，支持硬超时）"""
+        import urllib.request
+        import ssl
+        
+        results = []
+        url = f"https://datachart.500.com/ssq/history/newinc/history.php?limit={min(count, 200)}&sort=0"
+        
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            
+            req = urllib.request.Request(url, headers=self._get_headers())
+            with urllib.request.urlopen(req, timeout=self.REQUEST_TIMEOUT, context=ctx) as response:
+                if response.status == 200:
+                    html = response.read().decode('utf-8', errors='ignore')
+                    results = self._parse_500_html(html)
+        except Exception as e:
+            logger.warning(f"500彩票网同步请求失败: {e}")
+        
+        return results
     
     async def _fetch_from_500(self, count: int) -> List[Dict]:
         """从500彩票网获取数据"""
@@ -338,7 +419,7 @@ class LotteryScraper:
         url = "https://datachart.500.com/ssq/history/newinc/history.php"
         
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT)
+        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT, connect=self.CONNECT_TIMEOUT, sock_connect=self.SOCK_CONNECT_TIMEOUT, sock_read=self.REQUEST_TIMEOUT)
         
         try:
             async with aiohttp.ClientSession(connector=connector, headers=self._get_headers(), timeout=timeout) as session:
@@ -381,24 +462,55 @@ class LotteryScraper:
         return results
     
     async def _fetch_from_2yuan_with_retry(self, count: int) -> ScrapeResult:
-        """从彩票2元网获取（带重试）"""
+        """从彩票2元网获取（带重试+硬超时）"""
         last_error = ""
-        
+
         for retry in range(self.MAX_RETRIES):
             try:
                 if retry > 0:
                     await asyncio.sleep(self.RETRY_DELAY * retry)
-                
-                result = await self._fetch_from_2yuan(count)
+
+                loop = asyncio.get_event_loop()
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(None, self._fetch_from_2yuan_sync, count),
+                    timeout=self.SOURCE_TIMEOUT
+                )
                 if result:
                     return ScrapeResult(success=True, data=result, source="彩票2元网", retry_count=retry)
                 else:
                     last_error = "返回数据为空"
+            except asyncio.TimeoutError:
+                last_error = f"超时({self.SOURCE_TIMEOUT}秒)"
+                logger.warning(f"彩票2元网第{retry + 1}次尝试超时")
+                break
             except Exception as e:
                 last_error = f"{type(e).__name__}: {str(e)}"
                 logger.warning(f"彩票2元网第{retry + 1}次尝试失败: {last_error}")
-        
+
         return ScrapeResult(success=False, data=[], error_message=last_error, source="彩票2元网", retry_count=self.MAX_RETRIES)
+    
+    def _fetch_from_2yuan_sync(self, count: int) -> List[Dict]:
+        """彩票2元网同步版本"""
+        import urllib.request
+        import ssl
+        
+        results = []
+        url = "https://www.2yuan.cn/ssq/kjjg.html"
+        
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            
+            req = urllib.request.Request(url, headers=self._get_headers())
+            with urllib.request.urlopen(req, timeout=self.REQUEST_TIMEOUT, context=ctx) as response:
+                if response.status == 200:
+                    html = response.read().decode('utf-8', errors='ignore')
+                    results = self._parse_2yuan_html(html)
+        except Exception as e:
+            logger.warning(f"彩票2元网同步请求失败: {e}")
+        
+        return results
     
     async def _fetch_from_2yuan(self, count: int) -> List[Dict]:
         """从彩票2元网获取数据"""
@@ -406,7 +518,7 @@ class LotteryScraper:
         url = "https://www.2yuan.cn/ssq/kjjg.html"
         
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT)
+        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT, connect=self.CONNECT_TIMEOUT, sock_connect=self.SOCK_CONNECT_TIMEOUT, sock_read=self.REQUEST_TIMEOUT)
         
         try:
             async with aiohttp.ClientSession(connector=connector, headers=self._get_headers(), timeout=timeout) as session:
@@ -448,24 +560,72 @@ class LotteryScraper:
         return results
     
     async def _fetch_from_kjla_with_retry(self, count: int) -> ScrapeResult:
-        """从开奖啦获取（带重试）"""
+        """从开奖啦获取（带重试+硬超时）"""
         last_error = ""
-        
+
         for retry in range(self.MAX_RETRIES):
             try:
                 if retry > 0:
                     await asyncio.sleep(self.RETRY_DELAY * retry)
-                
-                result = await self._fetch_from_kjla(count)
+
+                loop = asyncio.get_event_loop()
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(None, self._fetch_from_kjla_sync, count),
+                    timeout=self.SOURCE_TIMEOUT
+                )
                 if result:
                     return ScrapeResult(success=True, data=result, source="开奖啦", retry_count=retry)
                 else:
                     last_error = "返回数据为空"
+            except asyncio.TimeoutError:
+                last_error = f"超时({self.SOURCE_TIMEOUT}秒)"
+                logger.warning(f"开奖啦第{retry + 1}次尝试超时")
+                break
             except Exception as e:
                 last_error = f"{type(e).__name__}: {str(e)}"
                 logger.warning(f"开奖啦第{retry + 1}次尝试失败: {last_error}")
-        
+
         return ScrapeResult(success=False, data=[], error_message=last_error, source="开奖啦", retry_count=self.MAX_RETRIES)
+    
+    def _fetch_from_kjla_sync(self, count: int) -> List[Dict]:
+        """开奖啦同步版本"""
+        import urllib.request
+        import ssl
+        
+        results = []
+        url = "https://www.kjla.com/ssq/history"
+        
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            
+            req = urllib.request.Request(url, headers=self._get_headers())
+            with urllib.request.urlopen(req, timeout=self.REQUEST_TIMEOUT, context=ctx) as response:
+                if response.status == 200:
+                    html = response.read().decode('utf-8', errors='ignore')
+                    pattern = r'(\d{7})[^\d]*?(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})'
+                    matches = re.findall(pattern, html)
+                    
+                    for match in matches[:count]:
+                        try:
+                            period = int(match[0])
+                            red_balls = sorted([int(match[i]) for i in range(1, 7)])
+                            blue_ball = int(match[7])
+                            
+                            if len(red_balls) == 6 and all(1 <= b <= 33 for b in red_balls) and 1 <= blue_ball <= 16:
+                                results.append({
+                                    "period": period,
+                                    "red_balls": red_balls,
+                                    "blue_ball": blue_ball,
+                                    "draw_date": ""
+                                })
+                        except (ValueError, IndexError):
+                            continue
+        except Exception as e:
+            logger.warning(f"开奖啦同步请求失败: {e}")
+        
+        return results
     
     async def _fetch_from_kjla(self, count: int) -> List[Dict]:
         """从开奖啦获取数据"""
@@ -473,14 +633,13 @@ class LotteryScraper:
         url = "https://www.kjla.com/ssq/history"
         
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT)
+        timeout = aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT, connect=self.CONNECT_TIMEOUT, sock_connect=self.SOCK_CONNECT_TIMEOUT, sock_read=self.REQUEST_TIMEOUT)
         
         try:
             async with aiohttp.ClientSession(connector=connector, headers=self._get_headers(), timeout=timeout) as session:
                 async with session.get(url) as response:
                     if response.status == 200:
                         html = await response.text()
-                        # 使用通用解析
                         pattern = r'(\d{7})[^\d]*?(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})[^\d]+(\d{1,2})'
                         matches = re.findall(pattern, html)
                         
@@ -504,10 +663,10 @@ class LotteryScraper:
         
         return results
     
-    async def _fetch_from_local_generator(self, count: int) -> ScrapeResult:
+    async def _fetch_from_local_generator(self, count: int, start_period: int = 2024001) -> ScrapeResult:
         """本地生成数据（最后备选）"""
-        logger.info("所有网络数据源失败，使用本地生成数据")
-        data = generate_sample_data(2024001, count)
+        logger.info(f"使用本地生成数据: {count}条, 起始期号{start_period}")
+        data = generate_sample_data(start_period, count)
         return ScrapeResult(
             success=True,
             data=data,
